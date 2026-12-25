@@ -1,0 +1,542 @@
+#version 310 es
+precision highp float;
+precision highp int;
+
+// @include common_elements.glsl
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) buffer GridBuffer {
+    uvec4 cells[];
+} grid;
+
+uniform ivec2 uGridSize;
+uniform ivec2 uOffset;         // Cycles across (0,0), (1,1), (1,0), (0,1)
+uniform uint uFrame;
+uniform int uGravityEnabled;
+
+// Slot indices inside 2x2 Margolus block:
+//   0 = TL (x0,   y0)    1 = TR (x0+1, y0)
+//   2 = BL (x0,   y0+1)  3 = BR (x0+1, y0+1)
+
+void swapCells(inout uvec4 a, inout uvec4 b) {
+    uvec4 tmp = a;
+    a = b;
+    b = tmp;
+}
+
+bool isCloneable(uint id) {
+    return id != ELEM_EMPTY && id != ELEM_WALL && id != ELEM_CLONE && id != ELEM_VOID;
+}
+
+bool canFallInto(uvec4 mover, uvec4 target) {
+    uint mId = getElemId(mover);
+    uint tId = getElemId(target);
+    if (isSolid(tId)) return false;
+    if (tId == ELEM_EMPTY) return true;
+    int mD = getDensity(mover);
+    int tD = getDensity(target);
+    if (isPowder(mId)) {
+        return (isLiquid(tId) || isGas(tId)) && mD > tD;
+    }
+    if (isLiquid(mId)) {
+        return (isLiquid(tId) || isGas(tId)) && mD > tD;
+    }
+    return false;
+}
+
+bool canRiseInto(uvec4 gas, uvec4 target) {
+    uint tId = getElemId(target);
+    if (tId == ELEM_EMPTY) return true;
+    if (isGas(tId)) {
+        return getDensity(gas) < getDensity(target);
+    }
+    return false;
+}
+
+void igniteTarget(inout uvec4 target, inout uint rng, float fireTemp, uint minLife, uint lifeSpan) {
+    uint life = minLife + uint(randFloat(rng) * float(lifeSpan));
+    uint tint = pcgHash(rng) & 0xFFu;
+    rng = pcgHash(rng);
+    target = makeCell(ELEM_FIRE, 0u, fireTemp, life, tint, 0u, 0u, FLAG_BURNING);
+}
+
+void applyPairReaction(inout uvec4 a, inout uvec4 b, inout uint rng) {
+    uint idA = getElemId(a);
+    uint idB = getElemId(b);
+    if (idA == ELEM_EMPTY && idB == ELEM_EMPTY) return;
+    if (idA == idB) {
+        // Brine diffuses slowly through water
+        if (idA == ELEM_WATER) {
+            bool brA = hasFlag(a, FLAG_BRINE);
+            bool brB = hasFlag(b, FLAG_BRINE);
+            if (brA != brB && randFloat(rng) < 0.08) {
+                setFlag(a, FLAG_BRINE, true);
+                setFlag(b, FLAG_BRINE, true);
+            }
+        }
+        return;
+    }
+
+    // --- VOID: destroys touching non-indestructible particles ---
+    if (idA == ELEM_VOID && !isIndestructible(idB) && idB != ELEM_EMPTY) {
+        b = makeEmptyCell(AMBIENT_TEMP);
+        return;
+    }
+    if (idB == ELEM_VOID && !isIndestructible(idA) && idA != ELEM_EMPTY) {
+        a = makeEmptyCell(AMBIENT_TEMP);
+        return;
+    }
+
+    // --- CLONE: learns first touching cloneable element and spawns copies ---
+    if (idA == ELEM_CLONE) {
+        uint ct = getCtype(a);
+        if (ct == ELEM_EMPTY && isCloneable(idB)) {
+            setCtype(a, idB);
+        } else if (ct != ELEM_EMPTY && idB == ELEM_EMPTY && randFloat(rng) < 0.30) {
+            b = defaultCellForElement(ct, rng);
+        }
+        return;
+    }
+    if (idB == ELEM_CLONE) {
+        uint ct = getCtype(b);
+        if (ct == ELEM_EMPTY && isCloneable(idA)) {
+            setCtype(b, idA);
+        } else if (ct != ELEM_EMPTY && idA == ELEM_EMPTY && randFloat(rng) < 0.30) {
+            a = defaultCellForElement(ct, rng);
+        }
+        return;
+    }
+
+    // Canonical symmetric helper flags
+    bool hasFire = (idA == ELEM_FIRE || idB == ELEM_FIRE);
+    bool hasLava = (idA == ELEM_LAVA || idB == ELEM_LAVA);
+    bool hasHeatSource = hasFire || hasLava;
+
+    // --- FIRE + WATER -> STEAM + heated WATER ---
+    if (idA == ELEM_FIRE && idB == ELEM_WATER) {
+        a = makeCell(ELEM_STEAM, 0u, 145.0, 0u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        setTemp(b, min(getTemp(b) + 28.0, 120.0));
+        return;
+    }
+    if (idB == ELEM_FIRE && idA == ELEM_WATER) {
+        b = makeCell(ELEM_STEAM, 0u, 145.0, 0u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        setTemp(a, min(getTemp(a) + 28.0, 120.0));
+        return;
+    }
+
+    // --- LAVA + WATER -> STONE + STEAM ---
+    if (idA == ELEM_LAVA && idB == ELEM_WATER) {
+        a = makeCell(ELEM_STONE, 0u, 420.0, 0u, getTint(a), 0u, 0u, 0u);
+        b = makeCell(ELEM_STEAM, 0u, 190.0, 0u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        return;
+    }
+    if (idB == ELEM_LAVA && idA == ELEM_WATER) {
+        b = makeCell(ELEM_STONE, 0u, 420.0, 0u, getTint(b), 0u, 0u, 0u);
+        a = makeCell(ELEM_STEAM, 0u, 190.0, 0u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        return;
+    }
+
+    // --- LAVA + ICE / SNOW -> STONE + STEAM/WATER ---
+    if (idA == ELEM_LAVA && (idB == ELEM_ICE || idB == ELEM_SNOW)) {
+        a = makeCell(ELEM_STONE, 0u, 360.0, 0u, getTint(a), 0u, 0u, 0u);
+        b = makeCell(randFloat(rng) < 0.65 ? ELEM_STEAM : ELEM_WATER, 0u, 115.0, 0u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        return;
+    }
+    if (idB == ELEM_LAVA && (idA == ELEM_ICE || idA == ELEM_SNOW)) {
+        b = makeCell(ELEM_STONE, 0u, 360.0, 0u, getTint(b), 0u, 0u, 0u);
+        a = makeCell(randFloat(rng) < 0.65 ? ELEM_STEAM : ELEM_WATER, 0u, 115.0, 0u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        return;
+    }
+
+    // --- LIQUID NITROGEN rapid freezing & quenching ---
+    if (idA == ELEM_LIQUID_NITROGEN && idB == ELEM_WATER) {
+        b = makeCell(ELEM_ICE, 0u, -45.0, 0u, getTint(b), 0u, 0u, 0u);
+        setTemp(a, min(getTemp(a) + 32.0, -140.0));
+        if (randFloat(rng) < 0.32) {
+            a = makeCell(ELEM_SMOKE, 0u, -155.0, 35u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        }
+        return;
+    }
+    if (idB == ELEM_LIQUID_NITROGEN && idA == ELEM_WATER) {
+        a = makeCell(ELEM_ICE, 0u, -45.0, 0u, getTint(a), 0u, 0u, 0u);
+        setTemp(b, min(getTemp(b) + 32.0, -140.0));
+        if (randFloat(rng) < 0.32) {
+            b = makeCell(ELEM_SMOKE, 0u, -155.0, 35u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        }
+        return;
+    }
+    if (idA == ELEM_LIQUID_NITROGEN && idB == ELEM_LAVA) {
+        b = makeCell(ELEM_STONE, 0u, 220.0, 0u, getTint(b), 0u, 0u, 0u);
+        a = makeCell(ELEM_SMOKE, 0u, -120.0, 40u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        return;
+    }
+    if (idB == ELEM_LIQUID_NITROGEN && idA == ELEM_LAVA) {
+        a = makeCell(ELEM_STONE, 0u, 220.0, 0u, getTint(a), 0u, 0u, 0u);
+        b = makeCell(ELEM_SMOKE, 0u, -120.0, 40u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        return;
+    }
+    if (idA == ELEM_LIQUID_NITROGEN && idB == ELEM_FIRE) {
+        b = makeCell(ELEM_SMOKE, 0u, -80.0, 28u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        a = makeCell(ELEM_SMOKE, 0u, -145.0, 32u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        return;
+    }
+    if (idB == ELEM_LIQUID_NITROGEN && idA == ELEM_FIRE) {
+        a = makeCell(ELEM_SMOKE, 0u, -80.0, 28u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        b = makeCell(ELEM_SMOKE, 0u, -145.0, 32u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+        return;
+    }
+
+    // --- SALT dissolves into WATER -> denser BRINE ---
+    if (idA == ELEM_SALT && idB == ELEM_WATER && !hasFlag(b, FLAG_BRINE)) {
+        if (randFloat(rng) < 0.08) {
+            a = makeCell(ELEM_WATER, 0u, getTemp(b), 0u, pcgHash(rng) & 0xFFu, 0u, 0u, FLAG_BRINE);
+            setFlag(b, FLAG_BRINE, true);
+            return;
+        }
+    }
+    if (idB == ELEM_SALT && idA == ELEM_WATER && !hasFlag(a, FLAG_BRINE)) {
+        if (randFloat(rng) < 0.08) {
+            b = makeCell(ELEM_WATER, 0u, getTemp(a), 0u, pcgHash(rng) & 0xFFu, 0u, 0u, FLAG_BRINE);
+            setFlag(a, FLAG_BRINE, true);
+            return;
+        }
+    }
+
+    // --- SALT / BRINE melts ICE / SNOW when above -21C (from TPT ICEI/SNOW) ---
+    bool aSaline = (idA == ELEM_SALT) || (idA == ELEM_WATER && hasFlag(a, FLAG_BRINE));
+    bool bSaline = (idB == ELEM_SALT) || (idB == ELEM_WATER && hasFlag(b, FLAG_BRINE));
+    if (aSaline && (idB == ELEM_ICE || idB == ELEM_SNOW) && getTemp(b) > -21.0) {
+        if (randFloat(rng) < 0.025) {
+            float mt = max(getTemp(b), -15.0);
+            b = makeCell(ELEM_WATER, 0u, mt, 0u, getTint(b), 0u, 0u, FLAG_BRINE);
+            if (idA == ELEM_SALT) {
+                a = makeCell(ELEM_WATER, 0u, mt, 0u, getTint(a), 0u, 0u, FLAG_BRINE);
+            }
+            return;
+        }
+    }
+    if (bSaline && (idA == ELEM_ICE || idA == ELEM_SNOW) && getTemp(a) > -21.0) {
+        if (randFloat(rng) < 0.025) {
+            float mt = max(getTemp(a), -15.0);
+            a = makeCell(ELEM_WATER, 0u, mt, 0u, getTint(a), 0u, 0u, FLAG_BRINE);
+            if (idB == ELEM_SALT) {
+                b = makeCell(ELEM_WATER, 0u, mt, 0u, getTint(b), 0u, 0u, FLAG_BRINE);
+            }
+            return;
+        }
+    }
+
+    // --- FIRE / LAVA ignition reactions ---
+    if (hasHeatSource) {
+        bool aIsSrc = (idA == ELEM_FIRE || idA == ELEM_LAVA);
+        if (aIsSrc) {
+            if (idB == ELEM_GUNPOWDER && randFloat(rng) < 0.72) {
+                igniteTarget(b, rng, 1380.0, 60u, 45u);
+                setTemp(a, max(getTemp(a), 1150.0));
+                return;
+            }
+            if (idB == ELEM_METHANE && randFloat(rng) < 0.85) {
+                igniteTarget(b, rng, 1220.0, 50u, 38u);
+                setTemp(a, max(getTemp(a), 1050.0));
+                return;
+            }
+            if (idB == ELEM_OIL && randFloat(rng) < 0.42) {
+                igniteTarget(b, rng, 860.0, 95u, 55u);
+                return;
+            }
+            if (idB == ELEM_WOOD) {
+                uint ch = min(getChar(b) + 18u, 255u);
+                setChar(b, ch);
+                setTemp(b, min(getTemp(b) + 45.0, 900.0));
+                if (randFloat(rng) < 0.11) {
+                    igniteTarget(b, rng, 700.0, 100u, 55u);
+                }
+                return;
+            }
+            if (idA == ELEM_LAVA && idB == ELEM_SAND) {
+                setTemp(b, min(getTemp(b) + 75.0, 1600.0));
+                return;
+            }
+            if (idA == ELEM_FIRE && idB == ELEM_EMPTY && randFloat(rng) < 0.04) {
+                b = makeCell(ELEM_SMOKE, 0u, 260.0, 75u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+                return;
+            }
+        } else {
+            if (idA == ELEM_GUNPOWDER && randFloat(rng) < 0.72) {
+                igniteTarget(a, rng, 1380.0, 60u, 45u);
+                setTemp(b, max(getTemp(b), 1150.0));
+                return;
+            }
+            if (idA == ELEM_METHANE && randFloat(rng) < 0.85) {
+                igniteTarget(a, rng, 1220.0, 50u, 38u);
+                setTemp(b, max(getTemp(b), 1050.0));
+                return;
+            }
+            if (idA == ELEM_OIL && randFloat(rng) < 0.42) {
+                igniteTarget(a, rng, 860.0, 95u, 55u);
+                return;
+            }
+            if (idA == ELEM_WOOD) {
+                uint ch = min(getChar(a) + 18u, 255u);
+                setChar(a, ch);
+                setTemp(a, min(getTemp(a) + 45.0, 900.0));
+                if (randFloat(rng) < 0.11) {
+                    igniteTarget(a, rng, 700.0, 100u, 55u);
+                }
+                return;
+            }
+            if (idB == ELEM_LAVA && idA == ELEM_SAND) {
+                setTemp(a, min(getTemp(a) + 75.0, 1600.0));
+                return;
+            }
+            if (idB == ELEM_FIRE && idA == ELEM_EMPTY && randFloat(rng) < 0.04) {
+                a = makeCell(ELEM_SMOKE, 0u, 260.0, 75u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+                return;
+            }
+        }
+    }
+
+    // --- ACID corrosion (derived from TPT ACID.cpp) ---
+    if (idA == ELEM_ACID && !isAcidImmune(idB)) {
+        if (idB == ELEM_GUNPOWDER && randFloat(rng) < 0.28) {
+            igniteTarget(a, rng, 950.0, 65u, 40u);
+            igniteTarget(b, rng, 950.0, 65u, 40u);
+            return;
+        }
+        float chance = getAcidDissolveChance(idB);
+        if (chance > 0.0 && randFloat(rng) < chance) {
+            float exoTemp = min(getTemp(a) + 65.0, 400.0);
+            b = makeEmptyCell(exoTemp);
+            uint life = getLife(a);
+            if (life <= 18u) {
+                a = makeCell(ELEM_SMOKE, 0u, exoTemp, 30u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+            } else {
+                a.z = life - 18u;
+                setTemp(a, exoTemp);
+            }
+            return;
+        }
+    }
+    if (idB == ELEM_ACID && !isAcidImmune(idA)) {
+        if (idA == ELEM_GUNPOWDER && randFloat(rng) < 0.28) {
+            igniteTarget(a, rng, 950.0, 65u, 40u);
+            igniteTarget(b, rng, 950.0, 65u, 40u);
+            return;
+        }
+        float chance = getAcidDissolveChance(idA);
+        if (chance > 0.0 && randFloat(rng) < chance) {
+            float exoTemp = min(getTemp(b) + 65.0, 400.0);
+            a = makeEmptyCell(exoTemp);
+            uint life = getLife(b);
+            if (life <= 18u) {
+                b = makeCell(ELEM_SMOKE, 0u, exoTemp, 30u, pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+            } else {
+                b.z = life - 18u;
+                setTemp(b, exoTemp);
+            }
+            return;
+        }
+    }
+}
+
+void main() {
+    int bx = int(gl_GlobalInvocationID.x);
+    int by = int(gl_GlobalInvocationID.y);
+    int x0 = bx * 2 - uOffset.x;
+    int y0 = by * 2 - uOffset.y;
+
+    // Early out if entire 2x2 block is outside grid
+    if (x0 >= uGridSize.x || y0 >= uGridSize.y || x0 + 1 < 0 || y0 + 1 < 0) {
+        return;
+    }
+
+    ivec2 coords[4];
+    coords[0] = ivec2(x0,     y0);
+    coords[1] = ivec2(x0 + 1, y0);
+    coords[2] = ivec2(x0,     y0 + 1);
+    coords[3] = ivec2(x0 + 1, y0 + 1);
+
+    bool inB[4];
+    uvec4 c[4];
+    for (int k = 0; k < 4; k++) {
+        inB[k] = (coords[k].x >= 0 && coords[k].y >= 0 &&
+                  coords[k].x < uGridSize.x && coords[k].y < uGridSize.y);
+        if (inB[k]) {
+            c[k] = grid.cells[coords[k].y * uGridSize.x + coords[k].x];
+        } else {
+            c[k] = makeWallCell();
+        }
+    }
+
+    uint rng = seedFromCoord(ivec2(x0, y0), uFrame);
+    bool leftFirst = (randFloat(rng) < 0.5);
+
+    // ---------------------------------------------------------
+    // PASS A: Local pairwise chemical & special-element reactions
+    // ---------------------------------------------------------
+    if (leftFirst) {
+        applyPairReaction(c[0], c[2], rng);
+        applyPairReaction(c[1], c[3], rng);
+        applyPairReaction(c[0], c[1], rng);
+        applyPairReaction(c[2], c[3], rng);
+        applyPairReaction(c[0], c[3], rng);
+        applyPairReaction(c[1], c[2], rng);
+    } else {
+        applyPairReaction(c[1], c[3], rng);
+        applyPairReaction(c[0], c[2], rng);
+        applyPairReaction(c[2], c[3], rng);
+        applyPairReaction(c[0], c[1], rng);
+        applyPairReaction(c[1], c[2], rng);
+        applyPairReaction(c[0], c[3], rng);
+    }
+
+    // ---------------------------------------------------------
+    // PASS B: Race-condition-free mass-conserving movement
+    // ---------------------------------------------------------
+    bool moved[4];
+    moved[0] = false; moved[1] = false; moved[2] = false; moved[3] = false;
+
+    if (uGravityEnabled != 0) {
+        // 1. Vertical fall (powders & liquids down)
+        int colOrder0 = leftFirst ? 0 : 1;
+        int colOrder1 = leftFirst ? 1 : 0;
+
+        for (int s = 0; s < 2; s++) {
+            int topIdx = (s == 0) ? colOrder0 : colOrder1;
+            int botIdx = topIdx + 2;
+            uint tId = getElemId(c[topIdx]);
+            if (inB[topIdx] && inB[botIdx] && (isPowder(tId) || isLiquid(tId))) {
+                if (canFallInto(c[topIdx], c[botIdx])) {
+                    // Thick lava falls slightly slower for viscous look
+                    float fallProb = (tId == ELEM_LAVA) ? 0.72 : (tId == ELEM_SNOW ? 0.78 : 1.0);
+                    if (randFloat(rng) < fallProb) {
+                        swapCells(c[topIdx], c[botIdx]);
+                        moved[topIdx] = true;
+                        moved[botIdx] = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Diagonal powder piling & liquid slide down
+        int diagTop = leftFirst ? 0 : 1;
+        int diagBot = leftFirst ? 3 : 2;
+        if (!moved[diagTop] && !moved[diagBot] && inB[diagTop] && inB[diagBot]) {
+            uint tId = getElemId(c[diagTop]);
+            int adjBot = diagTop + 2;
+            if ((isPowder(tId) || isLiquid(tId)) && canFallInto(c[diagTop], c[diagBot])) {
+                // Only slide diagonally if straight down is blocked
+                if (!canFallInto(c[diagTop], c[adjBot])) {
+                    float diagProb = (tId == ELEM_LAVA) ? 0.48 : 0.92;
+                    if (randFloat(rng) < diagProb) {
+                        setMomentum(c[diagTop], leftFirst ? 2u : 1u);
+                        swapCells(c[diagTop], c[diagBot]);
+                        moved[diagTop] = true;
+                        moved[diagBot] = true;
+                    }
+                }
+            }
+        }
+        int diagTop2 = leftFirst ? 1 : 0;
+        int diagBot2 = leftFirst ? 2 : 3;
+        if (!moved[diagTop2] && !moved[diagBot2] && inB[diagTop2] && inB[diagBot2]) {
+            uint tId = getElemId(c[diagTop2]);
+            int adjBot2 = diagTop2 + 2;
+            if ((isPowder(tId) || isLiquid(tId)) && canFallInto(c[diagTop2], c[diagBot2])) {
+                if (!canFallInto(c[diagTop2], c[adjBot2])) {
+                    float diagProb = (tId == ELEM_LAVA) ? 0.48 : 0.92;
+                    if (randFloat(rng) < diagProb) {
+                        setMomentum(c[diagTop2], leftFirst ? 1u : 2u);
+                        swapCells(c[diagTop2], c[diagBot2]);
+                        moved[diagTop2] = true;
+                        moved[diagBot2] = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Gas buoyancy (rise straight up, then diagonally)
+        for (int s = 0; s < 2; s++) {
+            int topIdx = (s == 0) ? colOrder0 : colOrder1;
+            int botIdx = topIdx + 2;
+            if (!moved[topIdx] && !moved[botIdx] && inB[topIdx] && inB[botIdx]) {
+                uint bId = getElemId(c[botIdx]);
+                if (isGas(bId) && canRiseInto(c[botIdx], c[topIdx])) {
+                    float riseProb = (bId == ELEM_METHANE) ? 0.85 : (bId == ELEM_FIRE ? 0.72 : 0.62);
+                    if (randFloat(rng) < riseProb) {
+                        swapCells(c[botIdx], c[topIdx]);
+                        moved[topIdx] = true;
+                        moved[botIdx] = true;
+                    }
+                }
+            }
+        }
+
+        int gBot = leftFirst ? 2 : 3;
+        int gTop = leftFirst ? 1 : 0;
+        if (!moved[gBot] && !moved[gTop] && inB[gBot] && inB[gTop]) {
+            if (isGas(getElemId(c[gBot])) && canRiseInto(c[gBot], c[gTop]) && randFloat(rng) < 0.55) {
+                swapCells(c[gBot], c[gTop]);
+                moved[gBot] = true;
+                moved[gTop] = true;
+            }
+        }
+        int gBot2 = leftFirst ? 3 : 2;
+        int gTop2 = leftFirst ? 0 : 1;
+        if (!moved[gBot2] && !moved[gTop2] && inB[gBot2] && inB[gTop2]) {
+            if (isGas(getElemId(c[gBot2])) && canRiseInto(c[gBot2], c[gTop2]) && randFloat(rng) < 0.55) {
+                swapCells(c[gBot2], c[gTop2]);
+                moved[gBot2] = true;
+                moved[gTop2] = true;
+            }
+        }
+    }
+
+    // 4. Horizontal dispersion (liquids flatten smoothly; gases drift turbulently)
+    for (int row = 0; row < 2; row++) {
+        int lIdx = row * 2;
+        int rIdx = lIdx + 1;
+        if (!moved[lIdx] && !moved[rIdx] && inB[lIdx] && inB[rIdx]) {
+            uint lId = getElemId(c[lIdx]);
+            uint rId = getElemId(c[rIdx]);
+            bool lLiq = isLiquid(lId);
+            bool rLiq = isLiquid(rId);
+            bool lGas = isGas(lId);
+            bool rGas = isGas(rId);
+
+            if ((lLiq && rId == ELEM_EMPTY) || (rLiq && lId == ELEM_EMPTY)) {
+                uint liqId = lLiq ? lId : rId;
+                uint mom = getMomentum(lLiq ? c[lIdx] : c[rIdx]);
+                bool wantRight = lLiq;
+                float prob = (liqId == ELEM_LAVA) ? 0.24 : 0.88;
+                // Favor moving in stored momentum direction for natural waves/streams
+                if (wantRight && mom == 2u) prob = min(prob + 0.10, 0.98);
+                if (!wantRight && mom == 1u) prob = min(prob + 0.10, 0.98);
+                if (randFloat(rng) < prob) {
+                    if (lLiq) setMomentum(c[lIdx], 2u);
+                    else setMomentum(c[rIdx], 1u);
+                    swapCells(c[lIdx], c[rIdx]);
+                }
+            } else if (lLiq && rLiq && getDensity(c[lIdx]) != getDensity(c[rIdx])) {
+                // Gentle lateral density separation (oil glides over water)
+                if (randFloat(rng) < 0.35) {
+                    swapCells(c[lIdx], c[rIdx]);
+                }
+            } else if ((lGas && rId == ELEM_EMPTY) || (rGas && lId == ELEM_EMPTY)) {
+                if (randFloat(rng) < 0.55) {
+                    swapCells(c[lIdx], c[rIdx]);
+                }
+            } else if (lGas && rGas && randFloat(rng) < 0.25) {
+                swapCells(c[lIdx], c[rIdx]);
+            }
+        }
+    }
+
+    // Write back ONLY in-bounds cells
+    for (int k = 0; k < 4; k++) {
+        if (inB[k]) {
+            grid.cells[coords[k].y * uGridSize.x + coords[k].x] = c[k];
+        }
+    }
+}

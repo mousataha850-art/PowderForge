@@ -1,0 +1,204 @@
+#version 310 es
+precision highp float;
+precision highp int;
+
+// @include common_elements.glsl
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer GridIn {
+    uvec4 cells[];
+} gridIn;
+
+layout(std430, binding = 1) writeonly buffer GridOut {
+    uvec4 cells[];
+} gridOut;
+
+layout(std430, binding = 2) buffer StatsBuffer {
+    uint activeParticles;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uvec4 inspectedCell;
+} stats;
+
+uniform ivec2 uGridSize;
+uniform uint uFrame;
+uniform ivec2 uInspectCoord;
+
+shared uint wgCount;
+
+void main() {
+    uint localIdx = gl_LocalInvocationIndex;
+    if (localIdx == 0u) {
+        wgCount = 0u;
+    }
+    barrier();
+
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    bool inBounds = (coord.x >= 0 && coord.y >= 0 && coord.x < uGridSize.x && coord.y < uGridSize.y);
+    bool isActive = false;
+
+    if (inBounds) {
+        int idx = coord.y * uGridSize.x + coord.x;
+        uvec4 self = gridIn.cells[idx];
+        uint id = getElemId(self);
+        float tSelf = getTemp(self);
+        float kSelf = getConductivity(id);
+        uint rng = seedFromCoord(coord, uFrame + 7919u);
+
+        // 4-neighbor explicit thermal diffusion (strictly stable: 4 * 0.22 = 0.88 < 1.0)
+        float heatDelta = 0.0;
+        ivec2 offsets[4] = ivec2[4](
+            ivec2(-1, 0),
+            ivec2( 1, 0),
+            ivec2( 0,-1),
+            ivec2( 0, 1)
+        );
+        for (int n = 0; n < 4; n++) {
+            ivec2 nc = coord + offsets[n];
+            if (nc.x >= 0 && nc.y >= 0 && nc.x < uGridSize.x && nc.y < uGridSize.y) {
+                uvec4 nbr = gridIn.cells[nc.y * uGridSize.x + nc.x];
+                float tNbr = getTemp(nbr);
+                float kPair = min(kSelf, getConductivity(getElemId(nbr)));
+                heatDelta += (tNbr - tSelf) * kPair * 0.22;
+            }
+        }
+        float tNew = clamp(tSelf + heatDelta, MIN_TEMP, MAX_TEMP);
+
+        // Ambient relaxation & element internal thermal behavior
+        if (id == ELEM_EMPTY) {
+            tNew = mix(tNew, AMBIENT_TEMP, 0.032);
+        } else if (id == ELEM_FIRE) {
+            uint life = getLife(self);
+            if (life == 0u) {
+                if (randFloat(rng) < 0.22) {
+                    self = makeCell(ELEM_SMOKE, 0u, max(tNew * 0.4, 160.0), 75u + uint(randFloat(rng) * 60.0), pcgHash(rng) & 0xFFu, 0u, 0u, 0u);
+                } else {
+                    self = makeEmptyCell(min(tNew * 0.65, 320.0));
+                }
+                id = getElemId(self);
+                tNew = getTemp(self);
+            } else {
+                self.z = life - 1u;
+                tNew = max(tNew, 520.0);
+                // Slight natural cooling of dying embers
+                tNew -= 1.2;
+            }
+        } else if (id == ELEM_SMOKE) {
+            uint life = getLife(self);
+            if (life == 0u) {
+                self = makeEmptyCell(mix(tNew, AMBIENT_TEMP, 0.4));
+                id = ELEM_EMPTY;
+                tNew = getTemp(self);
+            } else {
+                self.z = life - 1u;
+                tNew = mix(tNew, AMBIENT_TEMP, 0.015);
+            }
+        } else if (id == ELEM_LAVA) {
+            // Very slow radiative cooling so lava pools stay glowing before turning to stone
+            tNew = max(tNew - 0.14, MIN_TEMP);
+        } else if (id == ELEM_LIQUID_NITROGEN) {
+            tNew = min(tNew + 0.06, MAX_TEMP);
+        } else if (id == ELEM_WALL) {
+            tNew = mix(tNew, AMBIENT_TEMP, 0.005);
+        }
+
+        // --- Phase changes & temperature-driven ignition (TPT-inspired thresholds in °C) ---
+        if (id == ELEM_ICE || id == ELEM_SNOW) {
+            if (tNew >= 0.0) {
+                self = makeCell(ELEM_WATER, 0u, max(tNew * 0.4, 2.0), 0u, getTint(self), 0u, 0u, 0u);
+            }
+        } else if (id == ELEM_WATER) {
+            bool isBrine = hasFlag(self, FLAG_BRINE);
+            float freezePt = isBrine ? -21.0 : 0.0;
+            float boilPt = isBrine ? 108.0 : 100.0;
+            if (tNew <= freezePt) {
+                self = makeCell(ELEM_ICE, 0u, tNew, 0u, getTint(self), 0u, 0u, 0u);
+            } else if (tNew >= boilPt) {
+                if (isBrine && randFloat(rng) < 0.25) {
+                    self = makeCell(ELEM_SALT, 0u, tNew, 0u, getTint(self), 0u, 0u, 0u);
+                } else {
+                    self = makeCell(ELEM_STEAM, 0u, max(tNew, 112.0), 0u, getTint(self), 0u, 0u, 0u);
+                }
+            }
+        } else if (id == ELEM_STEAM) {
+            tNew = mix(tNew, AMBIENT_TEMP, 0.003);
+            if (tNew <= 92.0) {
+                self = makeCell(ELEM_WATER, 0u, min(tNew, 88.0), 0u, getTint(self), 0u, 0u, 0u);
+            }
+        } else if (id == ELEM_LIQUID_NITROGEN) {
+            if (tNew >= -180.0) {
+                self = makeCell(ELEM_SMOKE, 0u, -150.0, 28u + uint(randFloat(rng) * 20.0), getTint(self), 0u, 0u, 0u);
+            }
+        } else if (id == ELEM_SAND) {
+            if (tNew >= 1100.0) {
+                self = makeCell(ELEM_GLASS, 0u, tNew, 0u, getTint(self), 0u, 0u, 0u);
+            }
+        } else if (id == ELEM_STONE) {
+            if (tNew >= 750.0) {
+                self = makeCell(ELEM_LAVA, ELEM_STONE, max(tNew, 820.0), 0u, getTint(self), 0u, 0u, 0u);
+            }
+        } else if (id == ELEM_METAL) {
+            if (tNew >= 1050.0) {
+                self = makeCell(ELEM_LAVA, ELEM_METAL, max(tNew, 1120.0), 0u, getTint(self), 0u, 0u, 0u);
+            }
+        } else if (id == ELEM_GLASS) {
+            if (tNew >= 1650.0) {
+                self = makeCell(ELEM_LAVA, ELEM_GLASS, max(tNew, 1700.0), 0u, getTint(self), 0u, 0u, 0u);
+            }
+        } else if (id == ELEM_LAVA) {
+            if (tNew <= 680.0) {
+                uint solidId = getCtype(self);
+                if (solidId != ELEM_METAL && solidId != ELEM_GLASS) {
+                    solidId = ELEM_STONE;
+                }
+                self = makeCell(solidId, 0u, tNew, 0u, getTint(self), 0u, 0u, 0u);
+            }
+        } else if (id == ELEM_WOOD) {
+            if (tNew >= 150.0 && randFloat(rng) < 0.16) {
+                setChar(self, min(getChar(self) + 4u, 255u));
+            }
+            if (tNew >= 340.0) {
+                if (randFloat(rng) < 0.85) {
+                    self = makeCell(ELEM_FIRE, 0u, max(tNew, 680.0), 95u + uint(randFloat(rng) * 55.0), getTint(self), 0u, 0u, FLAG_BURNING);
+                } else {
+                    self = makeCell(ELEM_SMOKE, 0u, 320.0, 80u, getTint(self), 0u, 0u, 0u);
+                }
+            }
+        } else if (id == ELEM_OIL) {
+            if (tNew >= 270.0) {
+                self = makeCell(ELEM_FIRE, 0u, max(tNew, 840.0), 95u + uint(randFloat(rng) * 50.0), getTint(self), 0u, 0u, FLAG_BURNING);
+            }
+        } else if (id == ELEM_METHANE) {
+            if (tNew >= 270.0) {
+                self = makeCell(ELEM_FIRE, 0u, max(tNew, 1220.0), 55u + uint(randFloat(rng) * 35.0), getTint(self), 0u, 0u, FLAG_BURNING);
+            }
+        } else if (id == ELEM_GUNPOWDER) {
+            if (tNew >= 280.0) {
+                self = makeCell(ELEM_FIRE, 0u, max(tNew, 1380.0), 65u + uint(randFloat(rng) * 40.0), getTint(self), 0u, 0u, FLAG_BURNING);
+            }
+        }
+
+        // Only overwrite temp if element didn't force a hotter/colder product temp on transition
+        if (getElemId(self) == id) {
+            setTemp(self, tNew);
+        }
+
+        gridOut.cells[idx] = self;
+        isActive = (getElemId(self) != ELEM_EMPTY);
+
+        if (coord.x == uInspectCoord.x && coord.y == uInspectCoord.y) {
+            stats.inspectedCell = self;
+        }
+    }
+
+    if (isActive) {
+        atomicAdd(wgCount, 1u);
+    }
+    barrier();
+
+    if (localIdx == 0u && wgCount > 0u) {
+        atomicAdd(stats.activeParticles, wgCount);
+    }
+}

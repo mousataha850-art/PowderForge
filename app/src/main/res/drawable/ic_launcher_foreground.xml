@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist sand dune / flame / grid pixel emblem -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M34,68 L54,44 L74,68 Z" />
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M42,68 L54,52 L66,68 Z" />
+    <path
+        android:fillColor="#EF4444"
+        android:pathData="M54,28 C58,36 62,40 58,47 C55,44 53,44 50,47 C46,40 50,36 54,28 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M32,68 h44 v6 h-44 z" />
+    <path
+        android:fillColor="#FDE68A"
+        android:pathData="M48,38 h4 v4 h-4 z M58,48 h3 v3 h-3 z M44,50 h3 v3 h-3 z M53,33 h3 v3 h-3 z" />
+</vector>

@@ -1,0 +1,103 @@
+#version 310 es
+precision highp float;
+precision highp int;
+
+// @include common_elements.glsl
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) buffer GridBuffer {
+    uvec4 cells[];
+} grid;
+
+uniform ivec2 uGridSize;
+uniform ivec2 uBBoxMin;
+uniform vec2 uPrevPos;
+uniform vec2 uCurrPos;
+uniform float uRadius;
+uniform int uShape;
+uniform int uToolMode;
+uniform uint uElementId;
+uniform int uReplaceMode;
+uniform uint uFrame;
+
+vec2 closestPointOnSegment(vec2 p, vec2 a, vec2 b) {
+    vec2 ab = b - a;
+    float lenSq = dot(ab, ab);
+    if (lenSq < 1e-5) {
+        return a;
+    }
+    float t = clamp(dot(p - a, ab) / lenSq, 0.0, 1.0);
+    return a + ab * t;
+}
+
+float sdSegmentBox(vec2 p, vec2 a, vec2 b, float r) {
+    // Check Chebyshev distance to closest point along segment
+    vec2 q = closestPointOnSegment(p, a, b);
+    vec2 d = abs(p - q);
+    return max(d.x, d.y) - r;
+}
+
+void main() {
+    ivec2 coord = uBBoxMin + ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x < 0 || coord.y < 0 || coord.x >= uGridSize.x || coord.y >= uGridSize.y) {
+        return;
+    }
+
+    vec2 p = vec2(coord) + 0.5;
+    vec2 closest = closestPointOnSegment(p, uPrevPos, uCurrPos);
+    float dist = length(p - closest);
+
+    bool hit = false;
+    uint rng = seedFromCoord(coord, uFrame + uint(coord.x) * 31u);
+
+    if (uShape == SHAPE_CIRCLE) {
+        hit = (dist <= uRadius);
+    } else if (uShape == SHAPE_SQUARE) {
+        hit = (sdSegmentBox(p, uPrevPos, uCurrPos, uRadius) <= 0.0);
+    } else {
+        // Spray: radial falloff probability for organic dust/mist scattering
+        if (dist <= uRadius) {
+            float normD = dist / max(uRadius, 1.0);
+            float prob = mix(0.42, 0.06, normD * normD);
+            hit = (randFloat(rng) < prob);
+        }
+    }
+
+    if (!hit) {
+        return;
+    }
+
+    int idx = coord.y * uGridSize.x + coord.x;
+    uvec4 curr = grid.cells[idx];
+    uint currElem = getElemId(curr);
+
+    if (uToolMode == TOOL_ERASE) {
+        grid.cells[idx] = makeEmptyCell(AMBIENT_TEMP);
+    } else if (uToolMode == TOOL_HEAT) {
+        float t = getTemp(curr);
+        float delta = (currElem == ELEM_EMPTY) ? 35.0 : 50.0;
+        setTemp(curr, min(t + delta, 3500.0));
+        grid.cells[idx] = curr;
+    } else if (uToolMode == TOOL_COOL) {
+        float t = getTemp(curr);
+        float delta = (currElem == ELEM_EMPTY) ? 35.0 : 50.0;
+        setTemp(curr, max(t - delta, -270.0));
+        grid.cells[idx] = curr;
+    } else {
+        // TOOL_DRAW
+        if (uReplaceMode == 0) {
+            if (currElem != ELEM_EMPTY) {
+                return;
+            }
+        } else {
+            // Preserve existing CLONE ctype when dragging clone brush over itself
+            if (uElementId == ELEM_CLONE && currElem == ELEM_CLONE) {
+                return;
+            }
+        }
+        uvec4 nextCell = defaultCellForElement(uElementId, rng);
+        // Preserve ambient temperature slightly for empty-space drawing if painting room-temp solids
+        grid.cells[idx] = nextCell;
+    }
+}

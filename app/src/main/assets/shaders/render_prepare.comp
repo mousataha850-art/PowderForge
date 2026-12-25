@@ -1,0 +1,176 @@
+#version 310 es
+precision highp float;
+precision highp int;
+
+// @include common_elements.glsl
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer GridBuffer {
+    uvec4 cells[];
+} grid;
+
+layout(rgba8, binding = 0) writeonly uniform highp image2D uOutTex;
+
+uniform ivec2 uGridSize;
+uniform int uViewMode; // 0 = Normal + Emissive, 1 = Thermal Heatmap
+uniform float uTime;
+
+// Blackbody-inspired emissive glow ramp for temperatures > 380°C
+vec3 blackbodyGlow(float tempC) {
+    if (tempC < 380.0) return vec3(0.0);
+    float t = clamp((tempC - 380.0) / 1500.0, 0.0, 1.0);
+    vec3 darkRed = vec3(0.55, 0.04, 0.01);
+    vec3 orange  = vec3(1.00, 0.42, 0.04);
+    vec3 yellow  = vec3(1.00, 0.88, 0.42);
+    vec3 white   = vec3(1.00, 0.98, 0.92);
+    if (t < 0.35) return mix(vec3(0.0), darkRed, t / 0.35);
+    if (t < 0.65) return mix(darkRed, orange, (t - 0.35) / 0.30);
+    if (t < 0.90) return mix(orange, yellow, (t - 0.65) / 0.25);
+    return mix(yellow, white, (t - 0.90) / 0.10);
+}
+
+// Scientific thermal colormap: -200°C (icy cyan) -> 22°C (indigo) -> 1400°C+ (white-yellow)
+vec3 thermalColormap(float tempC) {
+    if (tempC < 22.0) {
+        float t = clamp((tempC - (-200.0)) / 222.0, 0.0, 1.0);
+        vec3 cyan  = vec3(0.32, 0.96, 1.00);
+        vec3 blue  = vec3(0.08, 0.34, 0.92);
+        vec3 base  = vec3(0.05, 0.05, 0.16);
+        if (t < 0.55) return mix(cyan, blue, t / 0.55);
+        return mix(blue, base, (t - 0.55) / 0.45);
+    } else {
+        float t = clamp((tempC - 22.0) / 1378.0, 0.0, 1.0);
+        vec3 base    = vec3(0.05, 0.05, 0.16);
+        vec3 magenta = vec3(0.62, 0.08, 0.56);
+        vec3 redOrg  = vec3(0.96, 0.30, 0.06);
+        vec3 yelWht  = vec3(1.00, 0.96, 0.72);
+        if (t < 0.25) return mix(base, magenta, t / 0.25);
+        if (t < 0.60) return mix(magenta, redOrg, (t - 0.25) / 0.35);
+        return mix(redOrg, yelWht, (t - 0.60) / 0.40);
+    }
+}
+
+vec3 baseElementColor(uvec4 c, float noise) {
+    uint id = getElemId(c);
+    float temp = getTemp(c);
+    uint life = getLife(c);
+    float charFrac = float(getChar(c)) * (1.0 / 255.0);
+    float n = (noise - 0.5) * 2.0; // -1..1
+
+    if (id == ELEM_EMPTY)           return vec3(0.043, 0.058, 0.090);
+    if (id == ELEM_WALL)            return vec3(0.28, 0.31, 0.37) + n * 0.025;
+    if (id == ELEM_STONE)           return vec3(0.50, 0.51, 0.54) + n * 0.06;
+    if (id == ELEM_WOOD) {
+        vec3 rawWood = vec3(0.52, 0.33, 0.17) + n * 0.045;
+        vec3 charred = vec3(0.11, 0.09, 0.08);
+        return mix(rawWood, charred, charFrac * 0.85);
+    }
+    if (id == ELEM_METAL)           return vec3(0.42, 0.46, 0.56) + n * 0.04;
+    if (id == ELEM_ICE)             return vec3(0.62, 0.82, 0.98) + n * 0.05;
+    if (id == ELEM_GLASS)           return vec3(0.42, 0.56, 0.64) + n * 0.045;
+    if (id == ELEM_SAND)            return vec3(0.92, 0.78, 0.48) + n * 0.065;
+    if (id == ELEM_GUNPOWDER)       return vec3(0.27, 0.27, 0.30) + n * 0.045;
+    if (id == ELEM_SALT)            return vec3(0.93, 0.94, 0.96) + n * 0.035;
+    if (id == ELEM_SNOW)            return vec3(0.84, 0.92, 1.00) + n * 0.04;
+    if (id == ELEM_WATER) {
+        vec3 pure  = vec3(0.14, 0.36, 0.92);
+        vec3 brine = vec3(0.20, 0.58, 0.90);
+        return mix(pure, brine, hasFlag(c, FLAG_BRINE) ? 1.0 : 0.0) + n * 0.03;
+    }
+    if (id == ELEM_OIL)             return vec3(0.26, 0.23, 0.10) + n * 0.03;
+    if (id == ELEM_LAVA) {
+        float hot = clamp((temp - 680.0) / 1000.0, 0.0, 1.0);
+        return mix(vec3(0.90, 0.20, 0.03), vec3(1.00, 0.82, 0.24), hot) + n * 0.05;
+    }
+    if (id == ELEM_ACID)            return vec3(0.64, 0.96, 0.22) + n * 0.06;
+    if (id == ELEM_LIQUID_NITROGEN) return vec3(0.46, 0.78, 1.00) + n * 0.045;
+    if (id == ELEM_FIRE) {
+        // TPT flame gradient based on remaining life
+        float f = clamp(float(life) / 120.0, 0.0, 1.0);
+        vec3 core = vec3(1.00, 0.96, 0.65);
+        vec3 mid  = vec3(1.00, 0.45, 0.06);
+        vec3 tail = vec3(0.68, 0.10, 0.02);
+        if (f > 0.6) return mix(mid, core, (f - 0.6) / 0.4);
+        return mix(tail, mid, f / 0.6);
+    }
+    if (id == ELEM_STEAM)           return vec3(0.68, 0.74, 0.88) + n * 0.04;
+    if (id == ELEM_SMOKE) {
+        if (temp < -40.0) {
+            // Cold liquid nitrogen vapor mist
+            return vec3(0.66, 0.86, 0.98) + n * 0.04;
+        }
+        float alpha = clamp(float(life) / 110.0, 0.15, 0.9);
+        vec3 bg = vec3(0.043, 0.058, 0.090);
+        vec3 sm = vec3(0.32, 0.33, 0.36) + n * 0.035;
+        return mix(bg, sm, alpha);
+    }
+    if (id == ELEM_METHANE)         return vec3(0.66, 0.82, 0.20) + n * 0.055;
+    if (id == ELEM_CLONE) {
+        float pulse = 0.85 + 0.15 * sin(uTime * 3.5);
+        return vec3(0.98, 0.78, 0.14) * pulse + n * 0.025;
+    }
+    if (id == ELEM_VOID) {
+        float pulse = 0.72 + 0.28 * sin(uTime * 4.5);
+        return vec3(0.45, 0.05, 0.09) * pulse + n * 0.02;
+    }
+    return vec3(1.0, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= uGridSize.x || coord.y >= uGridSize.y) {
+        return;
+    }
+
+    int idx = coord.y * uGridSize.x + coord.x;
+    uvec4 c = grid.cells[idx];
+    uint id = getElemId(c);
+    float temp = getTemp(c);
+    vec3 color;
+
+    if (uViewMode == 1) {
+        color = thermalColormap(temp);
+        // Subtle structural boost so solid walls/particles remain readable in thermal mode
+        if (id != ELEM_EMPTY) {
+            color = clamp(color * 1.12 + vec3(0.06), 0.0, 1.0);
+        }
+    } else {
+        float noise = float(getTint(c)) * (1.0 / 255.0);
+        color = baseElementColor(c, noise);
+
+        // Emissive blackbody glow on heated matter (Metal, Stone, Glass, Sand, Lava)
+        if (id != ELEM_EMPTY && id != ELEM_FIRE && id != ELEM_LAVA && temp > 380.0) {
+            vec3 glow = blackbodyGlow(temp);
+            color = clamp(color + glow * 0.85, 0.0, 1.0);
+        }
+
+        // Cheap 3x3 emissive halo bleed onto empty or dark neighboring cells
+        if (id == ELEM_EMPTY || id == ELEM_SMOKE || id == ELEM_STEAM) {
+            vec3 halo = vec3(0.0);
+            for (int dy = -1; dy <= 1; dy++) {
+                int ny = coord.y + dy;
+                if (ny < 0 || ny >= uGridSize.y) continue;
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (dx == 0 && dy == 0) continue;
+                    int nx = coord.x + dx;
+                    if (nx < 0 || nx >= uGridSize.x) continue;
+                    uvec4 nc = grid.cells[ny * uGridSize.x + nx];
+                    uint nid = getElemId(nc);
+                    if (nid == ELEM_FIRE) {
+                        halo += vec3(0.11, 0.045, 0.008);
+                    } else if (nid == ELEM_LAVA) {
+                        halo += vec3(0.09, 0.025, 0.004);
+                    } else if (nid != ELEM_EMPTY && getTemp(nc) > 650.0) {
+                        halo += vec3(0.05, 0.015, 0.003);
+                    } else if (nid == ELEM_LIQUID_NITROGEN) {
+                        halo += vec3(0.01, 0.03, 0.05);
+                    }
+                }
+            }
+            color = clamp(color + halo, 0.0, 1.0);
+        }
+    }
+
+    imageStore(uOutTex, coord, vec4(color, 1.0));
+}
